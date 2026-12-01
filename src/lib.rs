@@ -1,22 +1,19 @@
 mod cool;
 mod sing;
-mod utils;
 
-use std::future::Future;
 use std::io;
 
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Semaphore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(clippy::exhaustive_enums)]
+#[expect(clippy::exhaustive_enums)]
 pub enum Mode {
     SingMux,
     MuxCool,
 }
 
 #[derive(Debug, Clone, Copy)]
-#[allow(clippy::exhaustive_structs)]
+#[expect(clippy::exhaustive_structs)]
 pub struct Config {
     pub max_streams: usize,
     pub max_buffered_per_stream: usize,
@@ -35,18 +32,16 @@ impl Default for Config {
 
 pub async fn serve<I, C, F, S>(io: I, mode: Mode, config: Config, connector: C) -> io::Result<()>
 where
-    I: AsyncRead + AsyncWrite + Unpin + 'static,
-    C: Fn(String, u16) -> F + Clone + 'static,
-    F: Future<Output = io::Result<S>> + 'static,
-    S: AsyncRead + AsyncWrite + Unpin + 'static,
+    I: AsyncRead + AsyncWrite + Unpin,
+    C: Fn(String, u16) -> F,
+    F: Future<Output = io::Result<S>>,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
-    let config = Config {
-        max_buffered_per_stream: config.max_buffered_per_stream.max(1),
-        max_queued_output: config.max_queued_output.clamp(1, Semaphore::MAX_PERMITS),
-        ..config
-    };
     match mode {
-        Mode::SingMux => sing::serve(io, config, connector).await,
-        Mode::MuxCool => cool::serve(io, config, connector).await,
+        Mode::SingMux => sing::serve(io, config.max_streams, connector).await,
+        Mode::MuxCool => {
+            cool::serve(io, config, connector).await;
+            Ok(())
+        }
     }
 }

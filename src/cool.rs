@@ -1,287 +1,216 @@
-use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::future::{Future, poll_fn};
+use std::future::poll_fn;
 use std::io;
-use std::pin::{Pin, pin};
-use std::rc::Rc;
 use std::sync::Arc;
-use std::task::{Poll, Waker};
 
-use futures_util::Stream;
-use futures_util::future::{select, try_join};
-use futures_util::stream::unfold;
-use mux_cool_rs::{Decoder, Event};
+use futures_util::future::{AbortHandle, Abortable, try_join};
+use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, SinkExt, StreamExt, TryStreamExt};
+use mux_cool_rs::{Codec, Event, Frame};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio_util::bytes::{Bytes, BytesMut};
+use tokio_util::codec::{Decoder, FramedWrite};
+use tokio_util::io::ReaderStream;
 
 use crate::Config;
 
-#[derive(Default)]
-struct StreamShared {
-    buffer: VecDeque<Vec<u8>>,
-    buffered_len: usize,
-    eof: bool,
-    waker: Option<Waker>,
+struct Stream {
+    upload: Option<mpsc::UnboundedSender<(Bytes, OwnedSemaphorePermit)>>,
+    credit: Arc<Semaphore>,
+    abort: AbortHandle,
 }
 
-struct CoolStream<S> {
-    shared: Rc<RefCell<StreamShared>>,
-    fut: Pin<Box<dyn Future<Output = CoolEvent<S>>>>,
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
 }
 
-enum CoolEvent<S> {
-    Raw(Vec<Event>),
-    Connected(u32, io::Result<S>),
-    PumpDone(u32, io::Result<(u64, u64)>),
-}
-
-#[allow(clippy::single_call_fn)]
-pub(super) async fn serve<I, C, F, S>(io: I, config: Config, connector: C) -> io::Result<()>
+#[expect(clippy::single_call_fn)]
+pub(super) async fn serve<I, C, F, S>(io: I, config: Config, connector: C)
 where
     I: AsyncRead + AsyncWrite + Unpin,
-    C: Fn(String, u16) -> F + Clone + 'static,
-    F: Future<Output = io::Result<S>> + 'static,
-    S: AsyncRead + AsyncWrite + Unpin + 'static,
+    C: Fn(String, u16) -> F,
+    F: Future<Output = io::Result<S>>,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (reader_io, mut writer_io) = split(io);
-    let (frame_tx, mut frame_rx) = mpsc::channel::<(Vec<u8>, Option<OwnedSemaphorePermit>)>(16);
-    let budget = Arc::new(Semaphore::new(config.max_queued_output));
-    let mut reader = pin!(unfold(
-        (reader_io, Vec::with_capacity(16 * 1024)),
-        |(mut reader_io, mut pending)| async move {
-            loop {
-                let buffered = pending.len();
-                match Decoder.decode(&mut pending) {
-                    Ok(events) if !events.is_empty() => {
-                        return Some((events, (reader_io, pending)));
-                    }
-                    Ok(_) if pending.len() < buffered => continue,
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::error!("mux: tunnel reader failed: {error:?}");
-                        return None;
-                    }
-                }
-                match reader_io.read_buf(&mut pending).await {
-                    Ok(0) => {
-                        tracing::info!("mux: tunnel ended");
-                        return None;
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::error!("mux: tunnel reader failed: {error:?}");
-                        return None;
-                    }
-                }
+    let (mut tunnel_reader, tunnel_writer) = split(io);
+    let limit = config.max_queued_output.clamp(1, Semaphore::MAX_PERMITS);
+    let credit = config
+        .max_buffered_per_stream
+        .clamp(1, Semaphore::MAX_PERMITS);
+    let budget = Semaphore::new(limit);
+    let (frames, mut outgoing) = mpsc::channel(16);
+    let writer = async {
+        let mut sink = FramedWrite::new(tunnel_writer, Codec::default());
+        let mut held = Vec::new();
+        while let Some((frame, permit)) = outgoing.recv().await {
+            poll_fn(|cx| sink.poll_ready_unpin(cx)).await?;
+            if sink.write_buffer().is_empty() {
+                held.clear();
             }
-        },
-    ));
-    let writer = pin!(async {
-        while let Some((bytes, permit)) = frame_rx.recv().await {
-            if let Err(error) = writer_io.write_all(&bytes).await {
-                tracing::error!("mux: tunnel writer failed: {error:?}");
-                return;
+            sink.start_send_unpin(frame)?;
+            held.extend(permit);
+            if outgoing.is_empty() {
+                sink.flush().await?;
+                held.clear();
             }
-            drop(permit);
         }
-    });
+        drop(held);
+        io::Result::Ok(())
+    };
     let session = async {
-        let mut streams: HashMap<u32, CoolStream<S>> = HashMap::new();
+        let mut codec = Codec::default();
+        let mut buffer = BytesMut::with_capacity(16 * 1024);
+        let mut streams = HashMap::new();
+        let mut tasks = FuturesUnordered::new();
+        let mut resets = VecDeque::new();
         loop {
-            let Some(event) = poll_fn(|cx| {
-                if let Poll::Ready(events) = reader.as_mut().poll_next(cx) {
-                    return Poll::Ready(events.map(CoolEvent::Raw));
-                }
-                for stream in streams.values_mut() {
-                    if let Poll::Ready(event) = stream.fut.as_mut().poll(cx) {
-                        return Poll::Ready(Some(event));
+            while let Some(event) = codec.decode(&mut buffer).transpose() {
+                match event {
+                    Err(error) => {
+                        tracing::error!("mux: tunnel reader failed: {error}");
+                        return;
+                    }
+                    Ok(Event::Open { sid, target }) => {
+                        if streams.contains_key(&sid) {
+                            continue;
+                        }
+                        if streams.len() >= config.max_streams || !target.is_routable() {
+                            resets.push_back(sid);
+                            continue;
+                        }
+                        let (upload, mut queue) = mpsc::unbounded_channel();
+                        let (abort, registration) = AbortHandle::new_pair();
+                        streams.insert(
+                            sid,
+                            Stream {
+                                upload: Some(upload),
+                                credit: Arc::new(Semaphore::new(credit)),
+                                abort,
+                            },
+                        );
+                        let (connector, frames, budget) = (&connector, &frames, &budget);
+                        tasks.push(Abortable::new(
+                            async move {
+                                let (reader, mut writer) = split(
+                                    connector(target.host().into_owned(), target.port()).await?,
+                                );
+                                try_join(
+                                    async {
+                                        let mut up = 0;
+                                        while let Some((data, credit)) = queue.recv().await {
+                                            drop(credit);
+                                            writer.write_all(&data).await?;
+                                            up += data.len() as u64;
+                                        }
+                                        writer.shutdown().await?;
+                                        io::Result::Ok(up)
+                                    },
+                                    async {
+                                        let mut down = 0;
+                                        let mut chunks =
+                                            ReaderStream::with_capacity(reader, u16::MAX.into());
+                                        while let Some(data) = chunks.try_next().await? {
+                                            down += data.len() as u64;
+                                            let permits =
+                                                u32::try_from((data.len() + 8).min(limit))
+                                                    .unwrap_or(u32::MAX);
+                                            drop(
+                                                frames
+                                                    .send((
+                                                        Frame::Data { sid, data },
+                                                        budget.acquire_many(permits).await.ok(),
+                                                    ))
+                                                    .await,
+                                            );
+                                        }
+                                        drop(frames.send((Frame::Eof { sid }, None)).await);
+                                        Ok(down)
+                                    },
+                                )
+                                .await
+                            }
+                            .map(move |result| (sid, result)),
+                            registration,
+                        ));
+                    }
+                    Ok(Event::Data { sid, data }) => {
+                        let Some(stream) = streams.get(&sid) else {
+                            continue;
+                        };
+                        let accepted = stream.upload.as_ref().is_some_and(|upload| {
+                            Arc::clone(&stream.credit)
+                                .try_acquire_many_owned(
+                                    u32::try_from(data.len()).unwrap_or(u32::MAX),
+                                )
+                                .is_ok_and(|credit| upload.send((data, credit)).is_ok())
+                        });
+                        if !accepted {
+                            tracing::warn!("mux: stream {sid} exceeded its buffer, resetting");
+                            streams.remove(&sid);
+                            resets.push_back(sid);
+                        }
+                    }
+                    Ok(Event::Eof { sid }) => {
+                        if let Some(stream) = streams.get_mut(&sid) {
+                            stream.upload = None;
+                        }
+                    }
+                    Ok(Event::Reset { sid }) => {
+                        streams.remove(&sid);
+                    }
+                    Ok(Event::Reject { sid }) => {
+                        tracing::info!("mux: stream {sid} requests udp, rejecting");
+                        streams.remove(&sid);
+                        resets.push_back(sid);
                     }
                 }
-                Poll::Pending
-            })
-            .await
-            else {
-                break;
-            };
-            match event {
-                CoolEvent::Raw(events) => {
-                    for event in events {
-                        match event {
-                            Event::Open { sid, target } => {
-                                if streams.contains_key(&sid) {
-                                    continue;
-                                }
-                                if streams.len() >= config.max_streams || !target.is_routable() {
-                                    drop(frame_tx.send((Decoder.reset_frame(sid), None)).await);
-                                    continue;
-                                }
-                                let connector = connector.clone();
-                                streams.insert(
-                                    sid,
-                                    CoolStream {
-                                        shared: Rc::new(RefCell::new(StreamShared::default())),
-                                        fut: Box::pin(async move {
-                                            CoolEvent::Connected(
-                                                sid,
-                                                connector(
-                                                    target.host().into_owned(),
-                                                    target.port(),
-                                                )
-                                                .await,
-                                            )
-                                        }),
-                                    },
-                                );
-                            }
-                            Event::Data { sid, data } => {
-                                let mut overflow = false;
-                                if let Some(stream) = streams.get(&sid) {
-                                    let mut shared = stream.shared.borrow_mut();
-                                    if shared.eof
-                                        || shared.buffered_len.saturating_add(data.len())
-                                            > config.max_buffered_per_stream
-                                    {
-                                        overflow = true;
-                                    } else {
-                                        shared.buffered_len += data.len();
-                                        shared.buffer.push_back(data);
-                                        if let Some(waker) = shared.waker.take() {
-                                            waker.wake();
-                                        }
-                                    }
-                                }
-                                if overflow {
-                                    tracing::warn!(
-                                        "mux: stream {sid} exceeded its buffer, resetting"
-                                    );
-                                    drop(frame_tx.send((Decoder.reset_frame(sid), None)).await);
-                                    streams.remove(&sid);
-                                }
-                            }
-                            Event::Eof { sid } => {
-                                if let Some(stream) = streams.get(&sid) {
-                                    let mut shared = stream.shared.borrow_mut();
-                                    shared.eof = true;
-                                    if let Some(waker) = shared.waker.take() {
-                                        waker.wake();
-                                    }
-                                }
-                            }
-                            Event::Reset { sid } => {
-                                streams.remove(&sid);
-                            }
-                            Event::Reject { sid } => {
-                                tracing::info!("mux: stream {sid} requests udp, rejecting");
-                                drop(frame_tx.send((Decoder.reset_frame(sid), None)).await);
-                                streams.remove(&sid);
-                            }
+            }
+            tokio::select! {
+                biased;
+                permit = frames.reserve(), if !resets.is_empty() => {
+                    if let (Ok(permit), Some(sid)) = (permit, resets.pop_front()) {
+                        permit.send((Frame::Reset { sid }, None));
+                    }
+                }
+                Some(task) = tasks.next(), if !tasks.is_empty() => {
+                    let Ok((sid, result)) = task else {
+                        continue;
+                    };
+                    streams.remove(&sid);
+                    match result {
+                        Ok((up, down)) => {
+                            tracing::info!("mux: stream {sid} finished (up={up}, down={down})");
+                        }
+                        Err(error) => {
+                            tracing::warn!("mux: stream {sid} failed: {error}");
+                            resets.push_back(sid);
                         }
                     }
                 }
-                CoolEvent::Connected(sid, result) => match result {
-                    Ok(socket) => {
-                        let Some(stream) = streams.get_mut(&sid) else {
-                            continue;
-                        };
-                        let shared = Rc::clone(&stream.shared);
-                        let frame_tx = frame_tx.clone();
-                        let budget = Arc::clone(&budget);
-                        stream.fut = Box::pin(async move {
-                            let (mut socket_reader, mut socket_writer) = split(socket);
-                            CoolEvent::PumpDone(
-                                sid,
-                                try_join(
-                                    async {
-                                        let mut down = 0_u64;
-                                        let mut buffer = Vec::with_capacity(64 * 1024);
-                                        loop {
-                                            buffer.clear();
-                                            if socket_reader.read_buf(&mut buffer).await? == 0 {
-                                                drop(
-                                                    frame_tx
-                                                        .send((Decoder.eof_frame(sid), None))
-                                                        .await,
-                                                );
-                                                return Ok(down);
-                                            }
-                                            for chunk in buffer.chunks(Decoder.chunk_limit()) {
-                                                let frame = Decoder.data_frame(sid, chunk);
-                                                let Ok(permit) = Arc::clone(&budget)
-                                                    .acquire_many_owned(u32::try_from(
-                                                        frame.len().min(config.max_queued_output),
-                                                    )
-                                                    .unwrap_or(u32::MAX))
-                                                    .await
-                                                else {
-                                                    continue;
-                                                };
-                                                drop(frame_tx.send((frame, Some(permit))).await);
-                                            }
-                                            down += buffer.len() as u64;
-                                        }
-                                    },
-                                    async {
-                                        let mut up = 0_u64;
-                                        loop {
-                                            if !poll_fn(|cx| {
-                                                let mut shared = shared.borrow_mut();
-                                                if shared.buffered_len > 0 {
-                                                    return Poll::Ready(true);
-                                                }
-                                                if shared.eof {
-                                                    return Poll::Ready(false);
-                                                }
-                                                shared.waker = Some(cx.waker().clone());
-                                                Poll::Pending
-                                            })
-                                            .await
-                                            {
-                                                socket_writer.shutdown().await?;
-                                                return Ok(up);
-                                            }
-                                            let chunk = {
-                                                let mut shared = shared.borrow_mut();
-                                                let data = shared
-                                                    .buffer
-                                                    .pop_front()
-                                                    .ok_or_else(|| {
-                                                        io::Error::new(
-                                                            io::ErrorKind::InvalidData,
-                                                            "buffer length does not match stream data",
-                                                        )
-                                                    })?;
-                                                shared.buffered_len -= data.len();
-                                                data
-                                            };
-                                            socket_writer.write_all(&chunk).await?;
-                                            up += chunk.len() as u64;
-                                        }
-                                    },
-                                )
-                                .await,
-                            )
-                        });
+                read = tunnel_reader.read_buf(&mut buffer), if resets.is_empty() => match read {
+                    Ok(0) => {
+                        tracing::info!("mux: tunnel ended");
+                        return;
                     }
+                    Ok(_) => {}
                     Err(error) => {
-                        tracing::warn!("mux: stream {sid} connect failed: {error:?}");
-                        drop(frame_tx.send((Decoder.reset_frame(sid), None)).await);
-                        streams.remove(&sid);
-                    }
-                },
-                CoolEvent::PumpDone(sid, result) => match result {
-                    Ok((up, down)) => {
-                        tracing::info!("mux: stream {sid} finished (up={up}, down={down})");
-                        streams.remove(&sid);
-                    }
-                    Err(error) => {
-                        tracing::warn!("mux: stream {sid} pump failed: {error}");
-                        drop(frame_tx.send((Decoder.reset_frame(sid), None)).await);
-                        streams.remove(&sid);
+                        tracing::error!("mux: tunnel reader failed: {error}");
+                        return;
                     }
                 },
             }
         }
     };
-    select(pin!(session), writer).await;
-    Ok(())
+    tokio::select! {
+        biased;
+        result = writer => {
+            if let Err(error) = result {
+                tracing::error!("mux: tunnel writer failed: {error}");
+            }
+        }
+        () = session => {}
+    }
 }

@@ -162,11 +162,15 @@ unescaped_backticks = "warn"
 
 [dependencies]
 async_smux = "0.4.0"
-futures-util = "0.3"
-h2mux-rs = "0.0.4"
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "sink"] }
+h2mux-rs = "0.1.0"
 mux-cool-rs = "0.0.6"
 socksaddr = "0.0.5"
 tokio = { version = "1", features = ["io-util", "macros", "sync"] }
-tokio-util = { version = "0.7", features = ["compat"] }
-tracing = "0.1"
+tokio-util = { version = "0.7", features = ["codec", "compat", "io"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 yamux = "0.14.1"
+
+[patch.crates-io]
+mux-cool-rs = { path = "../mux-cool-rs" }
+socksaddr = { path = "../socksaddr" }
