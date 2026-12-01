@@ -260,7 +260,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mux-cool-rs"
-version = "0.0.6"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0a3ac047363b50283e62a8897eb57b94b2a19c8173045582be53aabdcf40c66"
 dependencies = [
  "socksaddr",
  "tokio-util",
@@ -395,7 +397,9 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "socksaddr"
-version = "0.0.5"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ced3e567c8389502933e8628254adc636cb2cf41d5df2f0c5aeadabd7968c1b"
 dependencies = [
  "hostname-validator",
  "thiserror",
