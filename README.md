@@ -1,4 +1,6 @@
 # mux-core
 
-`mux-core` defines the shared event model and decoder/encoder contract used by
-the stream multiplexing protocol crates.
+`mux-core` serves sing-mux (smux, yamux, h2mux) and Xray mux.cool sessions over
+any tokio `AsyncRead + AsyncWrite + Unpin` transport, relaying each accepted TCP
+stream to a caller-provided connector. UDP streams are rejected, and sing-mux
+clients must set `padding: false`.
